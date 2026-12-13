@@ -1,0 +1,49 @@
+#!/bin/sh
+# Scan the Git index only. Never print a matching line or its secret.
+set -eu
+scanner=$(git config --local --get hooks.gitleaksPath || printf '%s' gitleaks)
+if ! command -v "$scanner" >/dev/null 2>&1; then
+    echo "Gitleaks unavailable. See .githooks/README.md." >&2
+    exit 1
+fi
+
+# Block accidental forced adds, including empty files and binary key stores.
+if ! git diff --cached --quiet --no-ext-diff --diff-filter=ACMRT -- \
+    ':(glob,icase)**/.env' ':(glob,icase)**/.env.*' \
+    ':(exclude,glob,icase)**/.env.example' ':(exclude,glob,icase)**/.env.sample' \
+    ':(glob,icase)**/*.agekey' ':(glob,icase)**/*.p12' ':(glob,icase)**/*.pfx' \
+    ':(glob,icase)**/id_rsa' ':(glob,icase)**/id_ed25519'; then
+    echo "Blocked local environment or private key file. Check git diff --cached --name-only." >&2
+    exit 1
+fi
+
+# Supplement the built-in detectors for literal API keys and environment defaults.
+unset GITLEAKS_CONFIG
+GITLEAKS_CONFIG_TOML=$(cat <<'TOML'
+[extend]
+useDefault = true
+
+[[rules]]
+id = "literal-service-key"
+description = "Hardcoded API, access or secret key"
+regex = '''(?i)\b(?:[\w-]+[_-])?(?:api[_-]?key|secret[_-]?key|access[_-]?token|api[_-]?token|client[_-]?secret|password)["']?[ \t]*[:=][ \t]*["']?([a-z0-9_./+=~!@%:$-]{12,})'''
+secretGroup = 1
+
+[[rules]]
+id = "literal-env-default"
+description = "Credential used as a configuration fallback"
+regex = '''(?i)(?:getenv|environ\.get|env(?:\.str)?)\(\s*["'][\w-]*(?:key|token|secret|password)["']\s*,\s*(?:default\s*=\s*)?["']([^"'\r\n]{8,})["']'''
+secretGroup = 1
+
+[[rules]]
+id = "subscription-path"
+description = "Private subscription URL"
+regex = '''(?i)https?://[^/\s"']+/s/([a-z0-9_-]{24,})/'''
+secretGroup = 1
+TOML
+)
+export GITLEAKS_CONFIG_TOML
+if ! "$scanner" git --pre-commit --staged --redact=100 --no-banner --no-color --ignore-gitleaks-allow .; then
+    echo "Commit blocked. Review staged changes privately and stage the corrected files." >&2
+    exit 1
+fi
